@@ -20,6 +20,7 @@ from fheat_core.export.plots import CHARTS, source_series
 from fheat_core.export.tables import collect_tables
 from fheat_core.network import get_backend
 from fheat_core.network import multi
+from fheat_core.network.fheat_solver import annuity_factor
 from fheat_core.network.base import EMPTY_NETWORK, SOURCE_POWER_TOO_LOW, SOURCES_NOT_CONNECTED, TIME_LIMIT, NetworkBackendError
 from fheat_core.network.recalculate import recalculate_net
 from fheat_core.resources import load_pipe_info
@@ -105,11 +106,35 @@ def test_all_sources_feed_one_tree(parcels_gdf, temperature_series):
     assert sum(analysis["source_heat_mwh"]) == pytest.approx(heat, rel=1e-3)
     parts = analysis["margin"] - analysis["loss_cost"] - analysis["source_annuity"] - analysis["pipe_annuity"]
     assert analysis["profit"] == pytest.approx(parts)
+    # the economics are worked out apart from the net: both must give the same pipe costs
+    ocfg = OptimizationConfig()
+    pipe_cost = annuity_factor(ocfg.pipes_c_irr, ocfg.pipes_lifetime) * state.net_gdf[cols.PIPE_COST].sum()
+    assert analysis["pipe_annuity"] == pytest.approx(pipe_cost)
 
 
 def test_the_way_limit_one_gives_every_building_its_shortest_way(parcels_gdf, temperature_series):
     analysis = _run(TWO, _config(multi_route_factor=1.0), parcels_gdf, temperature_series)[0].network_analysis
     assert analysis["longest_way"] == pytest.approx(analysis["way_limit"])
+
+
+def test_the_way_limit_follows_the_buildings_left(parcels_gdf, temperature_series, monkeypatch):
+    seen, forced = {}, multi._forced
+
+    def keep_problem(p):
+        seen["p"] = p
+        return forced(p)
+
+    monkeypatch.setattr(multi, "_forced", keep_problem)
+    _run(_sources((WEST, 1e5, 0.05, 0.0)), _config(), parcels_gdf, temperature_series)
+    p = seen["p"]
+    tree = multi._Tree(p, set(p.demand)).grow(0.0, True)
+    far = max(tree.served, key=p.shortest.get)
+    inside, pipes, at, _ = tree._branch(far)
+    tree._cut(far, inside, pipes, at, inside & tree.served)
+    left = max(p.shortest[n] for n in tree.served)
+    assert left < p.shortest[far]
+    assert tree.way_limit == pytest.approx(1.5 * left)
+    assert tree.longest_way() <= tree.way_limit + 1e-6
 
 
 def test_recalculating_a_fresh_net_changes_nothing(parcels_gdf, temperature_series):

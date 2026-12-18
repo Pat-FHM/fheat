@@ -12,7 +12,7 @@ from fheat_core.cancel import CalculationCancelled, cancellable
 from fheat_core.config import FHeatConfig, NetworkMode, OptimizationConfig
 from fheat_core.network import get_backend
 from fheat_core.network.base import EMPTY_NETWORK, NetworkBackendError
-from fheat_core.network.fheat_solver import FheatSolverBackend, _chains, _pruned, _set_bounds
+from fheat_core.network.fheat_solver import FheatSolverBackend, street_chains, pruned_graph, _set_bounds
 from fheat_core.schemas import NetSchema
 from fheat_core.state import Phase, PipelineState
 from fheat_core.steps import network as network_step
@@ -49,9 +49,9 @@ def test_dead_ends_are_pruned_and_runs_become_one_chain():
     G = _graph([(S, a, "Quellenanschluss"), (a, b, STREET), (b, c, STREET), (c, B, HOUSE),
                 (b, d, STREET), (d, e, STREET)])
     keep = {S, B}
-    H = _pruned(G, keep)
+    H = pruned_graph(G, keep)
     assert d not in H and e not in H
-    chains = _chains(H, keep, _ones(H))
+    chains = street_chains(H, keep, _ones(H))
     assert sorted(ch.kind for ch in chains) == sorted(["Quellenanschluss", STREET, HOUSE])
     street = next(ch for ch in chains if ch.kind == STREET)
     assert street.length == pytest.approx(20.0) and len(street.nodes) == 3
@@ -63,7 +63,7 @@ def test_bridges_run_away_from_the_source_and_loops_both_ways():
     G = _graph([(S, a, "Quellenanschluss"), (a, b, STREET), (b, c, STREET), (c, a, STREET),
                 (b, X, HOUSE), (c, Y, HOUSE)])
     keep = {S, X, Y}
-    chains = _chains(_pruned(G, keep), keep, _ones(G))
+    chains = street_chains(pruned_graph(G, keep), keep, _ones(G))
     _set_bounds(chains, S, {X: [5.0], Y: [7.0]})
     by_end = {frozenset((ch.nodes[0], ch.nodes[-1])): ch for ch in chains}
     assert [(t, h, up) for t, h, up, _, _ in by_end[frozenset((S, a))].arcs] == [(S, a, 12.0)]

@@ -101,16 +101,16 @@ class FheatSolverBackend(DijkstraBackend):
         raise_if_cancelled()
         start = (source.geometry.iloc[0].x, source.geometry.iloc[0].y)
         node_of = [(c.x, c.y) for c in buildings[cols.CENTROID]]
-        H = _reachable(G, start, set(node_of))
+        H = reachable_graph(G, start, set(node_of))
         reached = np.array([n in H for n in node_of])
         if not reached.any():
             raise NetworkBackendError("No building can be reached from the heat source.", code=EMPTY_NETWORK)
         if not reached.all():
             logger.warning("%d building(s) cannot be reached from the heat source; they stay unconnected.",
                            int((~reached).sum()))
-        mult = _multipliers(H, civil_layers, buildings.crs, config.civil_cost_share)
+        mult = edge_multipliers(H, civil_layers, buildings.crs, config.civil_cost_share)
         keep = {n for n, r in zip(node_of, reached) if r} | {start}
-        chains = _chains(_pruned(H, keep), keep, mult)
+        chains = street_chains(pruned_graph(H, keep), keep, mult)
         demand = {}
         for n, r, q in zip(node_of, reached, buildings[cols.THERMAL_POWER].to_numpy(float)):
             if r:
@@ -136,7 +136,7 @@ class FheatSolverBackend(DijkstraBackend):
 # -- graph -----------------------------------------------------------------
 
 
-def _reachable(G, start, terminals) -> nx.Graph:
+def reachable_graph(G, start, terminals) -> nx.Graph:
     """The part of ``G`` the source reaches, without passing through a building."""
     if start not in G:
         return nx.Graph()
@@ -156,7 +156,7 @@ def _reachable(G, start, terminals) -> nx.Graph:
     return H
 
 
-def _multipliers(H, civil_layers, crs, share) -> dict:
+def edge_multipliers(H, civil_layers, crs, share) -> dict:
     """Civil works multiplier of every edge of ``H``, keyed by both directions (1 without layers)."""
     edges = list(H.edges)
     m = np.ones(len(edges))
@@ -170,7 +170,7 @@ def _multipliers(H, civil_layers, crs, share) -> dict:
     return out
 
 
-def _pruned(H, keep) -> nx.Graph:
+def pruned_graph(H, keep) -> nx.Graph:
     """``H`` without dead ends: nodes with one neighbour that are neither a building nor the source."""
     H = H.copy()
     stack = [n for n in H if H.degree(n) <= 1 and n not in keep]
@@ -184,7 +184,7 @@ def _pruned(H, keep) -> nx.Graph:
     return H
 
 
-def _chains(H, keep, mult) -> list[Chain]:
+def street_chains(H, keep, mult) -> list[Chain]:
     """Runs of edges of the same type through nodes with two neighbours, each one candidate edge."""
 
     def junction(n):
@@ -275,7 +275,7 @@ def _set_bounds(chains, start, demand) -> None:
 # -- model -----------------------------------------------------------------
 
 
-def _annuity(rate: float, years: float) -> float:
+def annuity_factor(rate: float, years: float) -> float:
     """Annuity factor [1/a]; the limit 1/years at a rate of 0."""
     if rate == 0:
         return 1.0 / years
@@ -290,8 +290,8 @@ class _Problem:
         ocfg = config.optimization
         self.chains, self.start, self.demand = chains, start, demand
         self.buildings, self.pipe_info, self.config, self.mult = buildings, pipe_info, config, mult
-        self.ann_pipe = _annuity(ocfg.pipes_c_irr, ocfg.pipes_lifetime)
-        self.ann_source = _annuity(ocfg.source_c_irr, ocfg.source_lifetime) * ocfg.source_c_inv  # €/(kW·a)
+        self.ann_pipe = annuity_factor(ocfg.pipes_c_irr, ocfg.pipes_lifetime)
+        self.ann_source = annuity_factor(ocfg.source_c_irr, ocfg.source_lifetime) * ocfg.source_c_inv  # €/(kW·a)
         self.loss_price = ocfg.source_price * HOURS + self.ann_source  # €/(kW·a) of heat losses
         self.margin = ocfg.heat_price - ocfg.source_price  # €/kWh sold
         self.ht, self.lt = config.supply_temperature, config.return_temperature

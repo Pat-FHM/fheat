@@ -15,8 +15,8 @@ its two sides (:mod:`fheat_core.algorithms.dispatch`).
    already there (GLF and DN steps). A weight from 0 to 1 trades these costs
    against the way to the nearest source, after the constrained Steiner tree of
    Vieth et al. and Lambert et al. (Energy 367, 2026, 142881). No way gets longer
-   than ``multi_route_factor`` times the longest one on the shortest routes; what
-   finds no such way gets its shortest one.
+   than ``multi_route_factor`` times the longest shortest way of the connected
+   buildings, as in the paper; what finds no such way gets its shortest one.
 3. Improving: the cheapest trees of all weights take branches off and put them
    back where they cost the least, until nothing gets cheaper. ``economic`` also
    leaves out branches that earn less than they cost.
@@ -48,7 +48,7 @@ from fheat_core.algorithms.dispatch import (
     split_load,
     validate_sources,
 )
-from fheat_core.algorithms.network import calculate_glf, calculate_velocity_loss, calculate_volumeflow
+from fheat_core.algorithms.network import calculate_glf, calculate_velocity_loss, calculate_volumeflow, pipe_index
 from fheat_core.algorithms.slp import build_load_profile
 from fheat_core.cancel import raise_if_cancelled
 from fheat_core.network.base import (
@@ -61,7 +61,7 @@ from fheat_core.network.base import (
 )
 from fheat_core.network.costs import COST_MAIN
 from fheat_core.network.dijkstra import DijkstraBackend
-from fheat_core.network.fheat_solver import HOURS, _annuity, _chains, _multipliers, _pruned, _reachable
+from fheat_core.network.fheat_solver import HOURS, annuity_factor, street_chains, edge_multipliers, pruned_graph, reachable_graph
 from fheat_core.network.pcst import run_pcst
 from fheat_core.resources import load_default_holidays, load_default_temperature, resolve_pipe_info
 
@@ -131,10 +131,10 @@ class _Problem:
         self.bit = {s: 1 << i for i, s in enumerate(self.sources)}
         self.powers, self.prices = source_powers(source), source[cols.SOURCE_PRICE].astype(float).tolist()
         # €/a per kW of every source; every kW more in the net costs that of the one covering the rest
-        self.kw_annuity = (_annuity(ocfg.source_c_irr, ocfg.source_lifetime) * source[cols.SOURCE_INVESTMENT].astype(float)).tolist()
+        self.kw_annuity = (annuity_factor(ocfg.source_c_irr, ocfg.source_lifetime) * source[cols.SOURCE_INVESTMENT].astype(float)).tolist()
         self.rest_annuity = self.kw_annuity[-1] if math.isinf(self.powers[-1]) else 0.0
         node_of = [(c.x, c.y) for c in buildings[cols.CENTROID]]
-        H = _reachable(G, self.sources[0], set(node_of))
+        H = reachable_graph(G, self.sources[0], set(node_of))
         if any(s not in H for s in self.sources):
             raise NetworkBackendError("No street connects the heat sources with each other.", code=SOURCES_NOT_CONNECTED)
         self.demand, self.heat = {}, {}  # building node -> (buildings, kW), kWh/a
@@ -150,7 +150,7 @@ class _Problem:
             logger.warning("%d building(s) cannot be reached from the heat sources; they stay unconnected.", unreached)
 
         keep = set(self.demand) | set(self.sources)
-        self.chains = _chains(_pruned(H, keep), keep, _multipliers(H, civil_layers, buildings.crs, config.civil_cost_share))
+        self.chains = street_chains(pruned_graph(H, keep), keep, edge_multipliers(H, civil_layers, buildings.crs, config.civil_cost_share))
         self.length = [ch.length for ch in self.chains]
         self.adjacent = {}  # node -> (neighbour, chain); none leaves a building: heat does not flow through it
         for c, ch in enumerate(self.chains):
@@ -161,13 +161,13 @@ class _Problem:
         ht, lt = config.supply_temperature, config.return_temperature
         self.flow_per_kw = calculate_volumeflow(1.0, ht, lt)
         self.max_flow = pipe_info["max_volumeFlow"].astype(float).tolist()
-        self.first_pipe = [0 if ch.kind == cols.EDGE_TYPE_HOUSE_CONNECTION else 2 for ch in self.chains]  # as pipe_index
-        unit, u_value = pipe_info[COST_MAIN].to_numpy(float), pipe_info["U-Value"].to_numpy(float)
-        annuity = _annuity(ocfg.pipes_c_irr, ocfg.pipes_lifetime)
-        k_loss = 2 * ((ht + lt) / 2 - 10) / 1000  # kW per W/(m·K) and m, as calculate_velocity_loss
+        self.first_pipe = [pipe_index(0.0, pipe_info, ch.kind) for ch in self.chains]  # bisect from there finds pipe_index's row
+        unit = pipe_info[COST_MAIN].to_numpy(float)
+        annuity = annuity_factor(ocfg.pipes_c_irr, ocfg.pipes_lifetime)
+        loss_per_m = np.array([calculate_velocity_loss(0.0, ht, lt, 1.0, row)[2] / HOURS for _, row in pipe_info.iterrows()])
         # per chain and pipe of the catalogue: annuity [€/a] and heat losses [kW]
         self.annuity = [(annuity * ch.cost_length * unit).tolist() for ch in self.chains]
-        self.loss = [(k_loss * u_value * ch.length).tolist() for ch in self.chains]
+        self.loss = [(loss_per_m * ch.length).tolist() for ch in self.chains]
         loss_price = HOURS * self.mean_price(sum(self.heat.values())) + self.rest_annuity  # €/a per kW
         self.cost = [[a + loss_price * kw for a, kw in zip(*row)] for row in zip(self.annuity, self.loss)]
         self.per_metre = annuity * float(unit[2])  # €/(m·a) of the smallest street pipe: a way in the unit of the costs
@@ -209,16 +209,17 @@ class _Tree:
         self.p, self.root = problem, problem.sources[0]
         # what every end of the tree brings: (buildings, kW, sources)
         self.loads = {n: (*problem.demand[n], 0) for n in served} | {s: (0, 0.0, problem.bit[s]) for s in problem.sources[1:]}
-        self.way_limit = problem.config.multi_route_factor * max(problem.shortest[n] for n in served)
         self._serve(served)
         self.parent = {}  # node -> (parent, chain)
         self.behind = {self.root: (0, 0.0, 0)}  # node -> (buildings, kW, sources)
 
     def _serve(self, served):
+        """``served`` are the buildings of the net: they set the sizing and, as in the paper, the way limit."""
         self.served = set(served)
         self.dispatch = Dispatch(
             self.p.powers, sum(self.p.demand[n][0] for n in served), sum(self.p.demand[n][1] for n in served)
         )
+        self.way_limit = self.p.config.multi_route_factor * max(self.p.shortest[n] for n in served)
 
     # -- costs
 
@@ -269,9 +270,13 @@ class _Tree:
             order.extend(children.get(u, ()))
         return order
 
-    def _ways(self, children) -> dict:
-        """Way [m] of every node to its nearest source along the tree."""
-        order = self._down(children)
+    def _layout(self) -> tuple[list, dict]:
+        """``(every node after its parent, way [m] of every node to its nearest source along the tree)``."""
+        order = self._down(self._children())
+        return order, self._ways(order)
+
+    def _ways(self, order) -> dict:
+        """Way [m] of every node in ``order`` (every node after its parent) to its nearest source along the tree."""
         way = {u: 0.0 if u in self.p.bit else math.inf for u in order}
         for v in reversed(order[1:]):
             u, c = self.parent[v]
@@ -282,8 +287,15 @@ class _Tree:
         return way
 
     def longest_way(self) -> float:
-        ways = self._ways(self._children())
+        ways = self._layout()[1]
         return max(ways[n] for n in self.served)
+
+    def _keep_way_limit(self):
+        """Buildings whose way is longer than ``way_limit`` get their shortest one."""
+        ways = self._layout()[1]
+        far = [n for n in self.served if ways[n] > self.way_limit + TOLERANCE]
+        if far:
+            self._shortest_ways(far)
 
     def _add(self, v, load, sign=1):
         """``load`` joins at ``v`` (or leaves with ``sign`` -1): everything up to the root has it behind it."""
@@ -300,18 +312,18 @@ class _Tree:
             self.parent[v], self.behind[v] = (u, c), (0, 0.0, 0)
         self._add(path[-1][0], load)
 
-    def _search(self, targets, load, weight, blocked=(), limit=math.inf, by_length=False):
+    def _search(self, targets, load, weight, blocked=(), limit=math.inf, by_length=False, layout=None):
         """Best way from the tree to one of ``targets`` for ``load``: ``(target, path, €/a, way to the source)`` or None.
 
         A label is (1 − weight) · costs + weight · way to the nearest source. The
         costs are the new pipes and what the pipes already there cost more;
-        ``by_length`` takes the length of the new pipes instead.
+        ``by_length`` takes the length of the new pipes instead. ``layout`` is
+        :meth:`_layout` of the tree as it is, if already known.
         """
-        p, children = self.p, self._children()
-        ways = self._ways(children)
+        p, (order, ways) = self.p, layout or self._layout()
         n, kw, sources = load
         more, label, pred, heap = {self.root: 0.0}, {}, {}, []
-        for u in self._down(children):
+        for u in order:
             if u != self.root:
                 a, c = self.parent[u]
                 bn, bkw, bsources = self.behind[u]
@@ -345,10 +357,11 @@ class _Tree:
                     heapq.heappush(heap, (new, v))
         return None
 
-    def _link(self, target, load, weight, way_limit, way_behind=0.0, blocked=(), limit=math.inf):
+    def _link(self, target, load, weight, way_limit, way_behind=0.0, blocked=(), limit=math.inf, layout=None):
         """:meth:`_search` with the first weight from ``weight`` on whose way keeps ``way_limit``; None without one."""
+        layout = layout or self._layout()
         for w in (w for w in WEIGHTS if w >= weight):
-            hit = self._search({target}, load, w, blocked, limit if w == 0 else math.inf)
+            hit = self._search({target}, load, w, blocked, limit if w == 0 else math.inf, layout=layout)
             if hit is None:
                 return None
             if hit[3] + way_behind <= way_limit + TOLERANCE:
@@ -365,9 +378,10 @@ class _Tree:
         while left:
             self.p.check()
             mean = (1, sum(self.loads[n][1] for n in left) / len(left), 0)
-            n = self._search(left, mean, weight)[0]
+            layout = self._layout()
+            n = self._search(left, mean, weight, layout=layout)[0]
             # a source that joins later only shortens the ways: checked at the end
-            hit = self._link(n, self.loads[n], weight, self.way_limit if sources_first else math.inf)
+            hit = self._link(n, self.loads[n], weight, self.way_limit if sources_first else math.inf, layout=layout)
             if hit:
                 self._attach(hit[1], self.loads[n])
             else:
@@ -375,18 +389,16 @@ class _Tree:
             left.discard(n)
             self._join_passed_sources()
         self._grow_sources()
-        ways = self._ways(self._children())
-        far = [n for n in self.served if ways[n] > self.way_limit + TOLERANCE]
-        if far:
-            self._shortest_ways(far)
+        self._keep_way_limit()
         return self
 
     def _grow_sources(self):
         """The sources not in the tree yet, the nearest one first."""
         self._join_passed_sources()
         while left := {s for s in self.p.sources[1:] if s not in self.parent}:
-            s = self._search(left, (0, 0.0, 0), 0.0, by_length=True)[0]
-            self._attach(self._link(s, self.loads[s], 0.0, math.inf)[1], self.loads[s])
+            layout = self._layout()
+            s = self._search(left, (0, 0.0, 0), 0.0, by_length=True, layout=layout)[0]
+            self._attach(self._link(s, self.loads[s], 0.0, math.inf, layout=layout)[1], self.loads[s])
             self._join_passed_sources()
 
     def _join_passed_sources(self):
@@ -552,7 +564,10 @@ class _Tree:
         self._add(at, self.behind[v], -1)
         for w in inside | {w for w, *_ in pipes}:
             del self.parent[w]
+        limit = self.way_limit
         self._serve(self.served - gone)
+        if self.way_limit < limit - TOLERANCE:  # the limit follows the buildings left; a branch without a source lengthens no way
+            self._keep_way_limit()
 
     # -- output
 
