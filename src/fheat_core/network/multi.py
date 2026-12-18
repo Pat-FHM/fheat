@@ -29,6 +29,7 @@ from __future__ import annotations
 import heapq
 import logging
 import math
+import time
 from bisect import bisect_right
 
 import geopandas as gpd
@@ -55,6 +56,7 @@ from fheat_core.network.base import (
     NO_ROUTABLE_STREETS,
     SOURCE_POWER_TOO_LOW,
     SOURCES_NOT_CONNECTED,
+    TIME_LIMIT,
     NetworkBackendError,
 )
 from fheat_core.network.costs import COST_MAIN
@@ -124,6 +126,7 @@ class _Problem:
     def __init__(self, G, buildings, source, pipe_info, config, civil_layers, shape):
         self.G, self.pipe_info, self.config, self.shape = G, pipe_info, config, shape
         self.ocfg = ocfg = config.optimization
+        self.deadline = time.monotonic() + ocfg.time_limit
         self.sources = [(s.x, s.y) for s in source.geometry]
         self.bit = {s: 1 << i for i, s in enumerate(self.sources)}
         self.powers, self.prices = source_powers(source), source[cols.SOURCE_PRICE].astype(float).tolist()
@@ -180,6 +183,14 @@ class _Problem:
                 if d + self.length[c] < self.shortest.get(v, math.inf):
                     self.shortest[v], self.towards[v] = d + self.length[c], (u, c)
                     heapq.heappush(heap, (self.shortest[v], v))
+
+    def check(self):
+        """Raise once the calculation is cancelled or ``time_limit`` is over."""
+        raise_if_cancelled()
+        if time.monotonic() > self.deadline:
+            raise NetworkBackendError(
+                f"The multi mode found no net within the time limit of {self.ocfg.time_limit} s.", code=TIME_LIMIT
+            )
 
     def heat_by_source(self, heat, loss_kw=0.0) -> list[float]:
         return [float(load.sum()) for load in split_load(heat * self.shape + loss_kw, self.powers)]
@@ -352,7 +363,7 @@ class _Tree:
             self._grow_sources()
         left = set(self.served)
         while left:
-            raise_if_cancelled()
+            self.p.check()
             mean = (1, sum(self.loads[n][1] for n in left) / len(left), 0)
             n = self._search(left, mean, weight)[0]
             # a source that joins later only shortens the ways: checked at the end
@@ -470,7 +481,7 @@ class _Tree:
         for _ in range(MAX_PASSES):
             moved = False
             for v in self._branches():
-                raise_if_cancelled()
+                self.p.check()
                 if v in self.parent:
                     moved |= self._move(v)
             if not moved:
@@ -508,7 +519,7 @@ class _Tree:
         p = self.p
         margin = p.ocfg.heat_price - max(p.prices)
         while True:
-            raise_if_cancelled()
+            self.p.check()
             now, best = self.result(), None
             short = now["missing_kw"] > 0
             for v in self._branches():

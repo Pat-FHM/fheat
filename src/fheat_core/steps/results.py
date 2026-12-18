@@ -15,7 +15,8 @@ from fheat_core.algorithms.slp import build_load_profile
 from fheat_core.algorithms.summary import network_length_split, summarize_buildings, summarize_pipes
 from fheat_core.config import NetworkMode
 from fheat_core.errors import NET_DISCONNECTED, PipelineInputError
-from fheat_core.network.recalculate import NODE_TOLERANCE, recalculate_net
+from fheat_core.network.base import SOURCE_POWER_TOO_LOW
+from fheat_core.network.recalculate import recalculate_net
 from fheat_core.resources import load_default_holidays, load_default_temperature, resolve_pipe_info
 from fheat_core.schemas import (
     LOAD_PROFILE_SCHEMA,
@@ -33,7 +34,7 @@ logger = logging.getLogger(__name__)
 def run(state: PipelineState, config, adapter) -> PipelineState:
     if state.net_gdf is None:
         raise PipelineInputError("The RESULTS step needs the network of the NETWORK step.")
-    net_gdf = _recalculated_net(state, config, adapter)
+    net_gdf, fed_sources = _recalculated_net(state, config, adapter)
     buildings = state.buildings_gdf
     buildings = buildings[connected_mask(buildings, state.planning_area_gdf)]
 
@@ -63,7 +64,8 @@ def run(state: PipelineState, config, adapter) -> PipelineState:
     total_power_glf = total_power_kw * glf
     source_summary_df = None
     if config.network_mode == NetworkMode.MULTI.value and state.source_gdf is not None:
-        source_summary_df = _split_over_sources(load_profile_df, state.source_gdf, net_gdf, total_power_glf)
+        source = state.source_gdf if fed_sources is None else state.source_gdf.iloc[fed_sources]
+        source_summary_df = _split_over_sources(load_profile_df, source, net_gdf, total_power_glf)
     LOAD_PROFILE_SCHEMA.validate(load_profile_df)
     net_length = net_gdf[cols.LENGTH].sum() if cols.LENGTH in net_gdf.columns else 0.0
     total_loss = net_gdf[cols.HEAT_LOSS].sum() / 1000 if cols.HEAT_LOSS in net_gdf.columns else 0.0
@@ -125,20 +127,30 @@ def run(state: PipelineState, config, adapter) -> PipelineState:
 def _split_over_sources(load_profile, source_gdf, net_gdf, power_glf: float) -> pd.DataFrame:
     """Add to ``load_profile`` what every heat source delivers in each hour; returns power, heat and share per source.
 
-    Only the sources a pipe of the net ends at: an edit may have cut one off.
+    ``source_gdf`` holds the sources feeding the net. Raises PipelineInputError
+    (``SOURCE_POWER_TOO_LOW``) when they lack power: an edit may have cut one off.
     """
-    source = source_gdf.to_crs(net_gdf.crs)
-    source = by_price(source[[net_gdf.distance(point).min() <= NODE_TOLERANCE for point in source.geometry]])
+    source = by_price(source_gdf)
     names = []
     for i in range(len(source)):
-        name = str(source[cols.SOURCE_NAME].iloc[i]) if cols.SOURCE_NAME in source.columns else f"Quelle {i + 1}"
-        names.append(name if name not in names else f"{name} ({i + 1})")
+        name = unique = str(source[cols.SOURCE_NAME].iloc[i]) if cols.SOURCE_NAME in source.columns else f"Quelle {i + 1}"
+        k = i + 1
+        while unique in names:
+            unique, k = f"{name} ({k})", k + 1
+        names.append(unique)
     powers = source_powers(source)
+    loss_kw = net_gdf[cols.HEAT_LOSS].sum() / len(load_profile)
+    # 0.1 %: the network step works out the losses on its own; they differ a little from the stored ones
+    if sum(powers) < (power_glf + loss_kw) * (1 - 1e-3):
+        raise PipelineInputError(
+            f"The heat sources feeding the net lack {power_glf + loss_kw - sum(powers):.0f} kW "
+            "for the buildings and the heat losses.",
+            code=SOURCE_POWER_TOO_LOW,
+        )
     for prefix, total in ((cols.SOURCE_LOAD, cols.TOTAL), (cols.SOURCE_LOAD_EXTRA_INSULATION, cols.TOTAL_EXTRA_INSULATION)):
         loads = split_load(load_profile[total].to_numpy(dtype=float), [kw / 1000 for kw in powers])  # MW
         for name, load in zip(names, loads):
             load_profile[prefix + name] = load.round(3)
-    loss_kw = net_gdf[cols.HEAT_LOSS].sum() / len(load_profile)
     heat = load_profile[[cols.SOURCE_LOAD + name for name in names]].sum().to_numpy(dtype=float)
     return pd.DataFrame({
         cols.HEAT_SOURCE: names,
@@ -151,7 +163,9 @@ def _split_over_sources(load_profile, source_gdf, net_gdf, power_glf: float) -> 
 def _recalculated_net(state: PipelineState, config, adapter):
     """The net with lengths, flows and DN following its geometry, which a planner may have edited.
 
-    Raises PipelineInputError (``NET_DISCONNECTED``) when pipes are not
+    Returns it with the positions in ``state.source_gdf`` of the heat sources
+    feeding it (``network_mode`` "multi", else None). Raises
+    PipelineInputError (``NET_DISCONNECTED``) when pipes are not
     connected to the heat source. A net whose lengths match its geometry
     stays as it is: it is untouched or
     the application recalculated it on every edit. Without a source the net
@@ -159,7 +173,7 @@ def _recalculated_net(state: PipelineState, config, adapter):
     """
     net_gdf = state.net_gdf
     if state.source_gdf is None or state.source_gdf.empty or net_gdf.empty:
-        return net_gdf
+        return net_gdf, None
     source = state.source_gdf.to_crs(net_gdf.crs)
     if config.network_mode != NetworkMode.MULTI.value:
         source = source.geometry.iloc[0]
@@ -173,10 +187,11 @@ def _recalculated_net(state: PipelineState, config, adapter):
             code=NET_DISCONNECTED,
         )
     stored = pd.to_numeric(state.net_gdf[cols.LENGTH], errors="coerce")
+    fed_sources = report.get("fed_sources")
     if (stored - state.net_gdf.geometry.length).abs().max() <= 1e-3:  # NaN: recalculated
-        return state.net_gdf
+        return state.net_gdf, fed_sources
     state.net_gdf = net_gdf
-    return net_gdf
+    return net_gdf, fed_sources
 
 
 def _temperature_year(state: PipelineState, buildings, config, adapter) -> tuple[TemperatureYear, str | None]:

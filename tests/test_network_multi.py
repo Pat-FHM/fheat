@@ -1,6 +1,9 @@
 """Multi backend: several heat sources feed one common net."""
 from __future__ import annotations
 
+import itertools
+from types import SimpleNamespace
+
 import geopandas as gpd
 import networkx as nx
 import numpy as np
@@ -12,10 +15,12 @@ from fheat_core import columns as cols
 from fheat_core.algorithms.dispatch import Dispatch, fill_rest, glf, split_load, validate_sources
 from fheat_core.cancel import CalculationCancelled, cancellable
 from fheat_core.config import FHeatConfig, OptimizationConfig
+from fheat_core.errors import PipelineInputError
 from fheat_core.export.plots import CHARTS, source_series
 from fheat_core.export.tables import collect_tables
 from fheat_core.network import get_backend
-from fheat_core.network.base import EMPTY_NETWORK, SOURCE_POWER_TOO_LOW, SOURCES_NOT_CONNECTED, NetworkBackendError
+from fheat_core.network import multi
+from fheat_core.network.base import EMPTY_NETWORK, SOURCE_POWER_TOO_LOW, SOURCES_NOT_CONNECTED, TIME_LIMIT, NetworkBackendError
 from fheat_core.network.recalculate import recalculate_net
 from fheat_core.resources import load_pipe_info
 from fheat_core.schemas import NetSchema
@@ -115,7 +120,7 @@ def test_recalculating_a_fresh_net_changes_nothing(parcels_gdf, temperature_seri
     dear, cheap = state.network_analysis["source_heat_mwh"]  # in the order of the frame
     assert cheap > dear
     again, report = recalculate_net(net, source, PIPES, 80, 50, 0.6)
-    assert report == {"disconnected": 0, "raised_manual": 0}
+    assert report == {"disconnected": 0, "raised_manual": 0, "fed_sources": [0, 1]}
     for column in (cols.THERMAL_POWER, cols.THERMAL_POWER_GLF, cols.HEAT_LOSS, cols.VELOCITY):
         assert again[column].to_numpy() == pytest.approx(net[column].to_numpy()), column
     assert (again[cols.NOMINAL_DIAMETER] == net[cols.NOMINAL_DIAMETER]).all()
@@ -126,12 +131,19 @@ def test_recalculating_a_fresh_net_changes_nothing(parcels_gdf, temperature_seri
 
 
 def test_a_source_cut_off_by_an_edit_no_longer_counts(parcels_gdf, temperature_series):
-    net = _run(TWO, _config(), parcels_gdf, temperature_series)[0].net_gdf
+    state, adapter = _run(TWO, _config(), parcels_gdf, temperature_series)
+    net = state.net_gdf
+    assert recalculate_net(net, TWO, PIPES, 80, 50, 0.6)[1]["fed_sources"] == [0, 1]
     last = net.index[[EAST in (line.coords[0], line.coords[-1]) for line in net.geometry]]
     again, report = recalculate_net(net.drop(last), TWO, PIPES, 80, 50, 0.6)
     alone, _ = recalculate_net(net.drop(last), Point(WEST), PIPES, 80, 50, 0.6)
-    assert report["disconnected"] == 0
+    assert report["disconnected"] == 0 and report["fed_sources"] == [0]
     assert again[cols.THERMAL_POWER_GLF].to_numpy() == pytest.approx(alone[cols.THERMAL_POWER_GLF].to_numpy())
+    # WEST alone (600 kW) cannot carry the net
+    state.net_gdf = net.drop(last)
+    with pytest.raises(PipelineInputError) as error:
+        results_step.run(state, _config(), adapter)
+    assert error.value.code == SOURCE_POWER_TOO_LOW
 
 
 def test_too_little_power(parcels_gdf, temperature_series):
@@ -167,6 +179,13 @@ def test_sources_no_street_connects(parcels_gdf, temperature_series):
 def test_cancel(parcels_gdf, temperature_series):
     with cancellable(lambda: True), pytest.raises(CalculationCancelled):
         _run(TWO, _config(), parcels_gdf, temperature_series)
+
+
+def test_time_limit(parcels_gdf, temperature_series, monkeypatch):
+    monkeypatch.setattr(multi, "time", SimpleNamespace(monotonic=itertools.count(0, 1e6).__next__))
+    with pytest.raises(NetworkBackendError) as error:
+        _run(TWO, _config(), parcels_gdf, temperature_series)
+    assert error.value.code == TIME_LIMIT
 
 
 def test_pipe_power_follows_the_order_of_the_sources():

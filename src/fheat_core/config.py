@@ -22,7 +22,7 @@ class OptimizationConfig:
 
     ``NetworkMode.EXPERT`` (fheat_solver, :mod:`fheat_core.network.fheat_solver`)
     uses all of them, ``NetworkMode.PCST`` only the economics.
-    ``NetworkMode.MULTI`` uses the mode and the economics; power, heat price and
+    ``NetworkMode.MULTI`` uses the mode, the economics and ``time_limit``; power, heat price and
     investment of each source are columns of the source frame instead.
     Supply/return temperature are NOT repeated here — they are taken from
     :class:`FHeatConfig` so there is exactly one source of truth.

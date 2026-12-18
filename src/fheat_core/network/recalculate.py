@@ -31,7 +31,7 @@ import pandas as pd
 import shapely
 
 from fheat_core import columns as cols
-from fheat_core.algorithms.dispatch import Dispatch, by_price, source_powers
+from fheat_core.algorithms.dispatch import Dispatch, by_price, run_order, source_powers
 from fheat_core.algorithms.network import (
     calculate_glf,
     calculate_velocity_loss,
@@ -68,7 +68,8 @@ def recalculate_net(
     the sources connected to it feed it. Rows keep their order and index.
     The report counts the pipes without a connection to the source
     (``disconnected``) and the DN chosen by hand that had to be raised
-    (``raised_manual``).
+    (``raised_manual``); for a frame of sources also the positions in it of
+    those feeding the net (``fed_sources``).
     """
     out = net.copy()
     report = {"disconnected": 0, "raised_manual": 0}
@@ -79,6 +80,7 @@ def recalculate_net(
     length = shapely.length(lines)
     powers = None
     if isinstance(source, gpd.GeoDataFrame):
+        order = run_order(source)
         source = by_price(source)
         powers = source_powers(source)
     points = [source] if powers is None else list(source.geometry)
@@ -108,6 +110,7 @@ def recalculate_net(
     dispatch, sources = None, np.zeros(len(out), dtype=int)  # per pipe the sources behind it, as a bit mask
     if powers is not None:
         fed = [(node, kw) for node, kw in zip(at_source, powers) if node in distance]
+        report["fed_sources"] = sorted(int(order[i]) for i, node in enumerate(at_source) if node in distance)
         for i, (node, _) in enumerate(fed):
             for u, v in zip(paths[node], paths[node][1:]):
                 sources[graph.edges[u, v]["row"]] |= 1 << i
